@@ -1,4 +1,5 @@
 const STORAGE_KEY = "keukenmaat-recipes-v1";
+const RESCUE_KEY = "keukenmaat-recipes-v1-herstel";
 const CATEGORIES = [
   { name: "Alle recepten", icon: "▦" },
   { name: "Hoofdgerechten", icon: "◒" },
@@ -125,7 +126,8 @@ const UNIT_DEFINITIONS = {
 
 const $ = (selector, root = document) => root.querySelector(selector);
 const $$ = (selector, root = document) => [...root.querySelectorAll(selector)];
-let state = loadState();
+// Wordt pas in init() geladen, als alle code en constanten klaar zijn.
+let state = null;
 let activeCategory = "Alle recepten";
 let searchQuery = "";
 let deferredInstallPrompt = null;
@@ -146,14 +148,31 @@ let view = { recipeId: null };
 let route = { page: "home" };
 let routeKey = "";
 let aiDraft = null;
+// Intro alleen bij het eerste gebruik op dit apparaat (los van de receptgegevens).
+const INTRO_KEY = "keukenmaat-intro-v1";
+// Producten die binnen zoveel dagen over datum gaan, krijgen aandacht.
+const EXPIRY_SOON_DAYS = 3;
+let expiryContext = null;
+
+function keepUnreadableData(saved) {
+  // Vangnet: onleesbare gegevens apart bewaren, zodat een volgende opslag ze nooit wist.
+  if (!saved) return;
+  try {
+    localStorage.setItem(RESCUE_KEY, saved);
+  } catch (error) {
+    console.error("Keukenmaat kon de onleesbare gegevens niet apart bewaren.", error);
+  }
+}
 
 function loadState() {
+  let saved = null;
   try {
-    const saved = localStorage.getItem(STORAGE_KEY);
+    saved = localStorage.getItem(STORAGE_KEY);
     if (!saved) return starterState();
     const parsed = JSON.parse(saved);
     if (!Array.isArray(parsed.recipes) || !parsed.recipes.every(isValidRecipe)) {
       console.warn("De opgeslagen receptgegevens hebben een onbekend formaat; het voorbeeld wordt gestart.");
+      keepUnreadableData(saved);
       return starterState();
     }
     const recipes = parsed.recipes.map(recipe => normalizeRecipe(recipe, parsed.settings?.portionSizes));
@@ -164,10 +183,12 @@ function loadState() {
         : recipes[0]?.id || null,
       settings: normalizeSettings(parsed.settings),
       menu: normalizeMenu(parsed.menu),
-      shopping: normalizeShopping(parsed.shopping)
+      shopping: normalizeShopping(parsed.shopping),
+      pantry: normalizePantry(parsed.pantry)
     };
   } catch (error) {
     console.error("Keukenmaat kon de lokale recepten niet lezen.", error);
+    keepUnreadableData(saved);
     return starterState();
   }
 }
@@ -178,7 +199,8 @@ function starterState() {
     activeRecipeId: STARTER_RECIPES[0].id,
     settings: normalizeSettings(),
     menu: [],
-    shopping: {}
+    shopping: {},
+    pantry: []
   };
 }
 
@@ -303,7 +325,8 @@ function normalizeSettings(settings) {
     household.push({ id, name, portion: cleanPortion(member.portion) ?? DEFAULT_PERSON_PORTION });
     if (household.length >= MAX_PEOPLE) break;
   }
-  return { household };
+  // askExpiry: bij het afvinken van een boodschap naar de houdbaarheidsdatum vragen (standaard aan).
+  return { household, askExpiry: settings?.askExpiry !== false };
 }
 
 const ISO_DATE = /^\d{4}-\d{2}-\d{2}$/;
@@ -651,6 +674,10 @@ function saveState() {
   }
 }
 
+function icon(name, className = "icon") {
+  return `<svg class="${className}" aria-hidden="true" focusable="false"><use href="#i-${name}"/></svg>`;
+}
+
 function escapeHtml(value = "") {
   return String(value).replace(/[&<>"']/g, char => ({
     "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
@@ -676,23 +703,6 @@ function visibleRecipes() {
     ].join(" ").toLocaleLowerCase("nl");
     return categoryMatches && (!query || searchableText.includes(query));
   }).sort((a, b) => a.name.localeCompare(b.name, "nl"));
-}
-
-function renderCategories() {
-  $("#category-nav").innerHTML = CATEGORIES.map(category => {
-    const count = category.name === "Alle recepten"
-      ? state.recipes.length
-      : state.recipes.filter(recipe => recipe.category === category.name).length;
-    return `<button class="category-button ${activeCategory === category.name ? "active" : ""}" data-category="${escapeHtml(category.name)}" aria-pressed="${activeCategory === category.name}"><span class="category-symbol">${category.icon}</span><span>${escapeHtml(category.name)}</span><span class="category-count">${count}</span></button>`;
-  }).join("");
-}
-
-function renderRecipeList() {
-  const recipes = visibleRecipes();
-  $("#recipe-count").textContent = recipes.length;
-  $("#recipe-list").innerHTML = recipes.length
-    ? recipes.map(recipe => `<button class="recipe-item ${route.page === "recipe" && recipe.id === route.id ? "active" : ""}" data-recipe-id="${escapeHtml(recipe.id)}" aria-current="${route.page === "recipe" && recipe.id === route.id ? "page" : "false"}"><span class="recipe-thumb">${recipeImageMarkup(recipe.image, "", "recipe-image")}</span><span class="recipe-summary"><strong>${escapeHtml(recipe.name)}</strong><small>${escapeHtml(recipe.category)} · ${escapeHtml(recipeTimeLabel(recipe) || "Tijd niet ingevuld")}</small></span><span class="recipe-current"></span></button>`).join("")
-    : `<div class="no-results">${searchQuery ? "Geen recepten gevonden. Probeer een andere zoekterm." : "Nog geen recepten in deze categorie."}</div>`;
 }
 
 function formatAmount(amount, recipe, targetServings) {
@@ -948,6 +958,8 @@ function categoryHash(name) {
 function parseRoute() {
   const path = location.hash.replace(/^#\/?/, "");
   try {
+    if (path === "recepten") return { page: "library" };
+    if (path === "voorraad") return { page: "pantry" };
     if (path.startsWith("recept/")) return { page: "recipe", id: decodeURIComponent(path.slice(7)) };
     if (path.startsWith("categorie/")) return { page: "category", category: decodeURIComponent(path.slice(10)) };
     const plannerMatch = /^(weekmenu|boodschappen)(?:\/(\d{4}-\d{2}-\d{2}))?$/.exec(path);
@@ -970,18 +982,28 @@ function handleRoute() {
   route = parseRoute();
   if (route.page === "recipe" && !recipeById(route.id)) route = { page: "home" };
   if (route.page === "category" && !CATEGORIES.some(category => category.name === route.category)) route = { page: "home" };
+  if (route.page === "category" && route.category === "Alle recepten") route = { page: "library" };
   if (route.page === "recipe" && state.activeRecipeId !== route.id) {
     state.activeRecipeId = route.id;
     saveState();
   }
-  if (route.page === "category") activeCategory = route.category;
+  activeCategory = route.page === "category" ? route.category : "Alle recepten";
   const key = JSON.stringify(route);
   renderApp();
   if (key !== routeKey) {
     routeKey = key;
     window.scrollTo(0, 0);
+    // Zachte overgang tussen schermen.
+    const detail = $("#recipe-detail");
+    detail.classList.remove("page-enter");
+    void detail.offsetWidth;
+    detail.classList.add("page-enter");
     // Schermlezers en toetsenbord: focus naar de nieuwe paginatitel.
-    $("#recipe-detail h1")?.focus({ preventScroll: true });
+    if (!pendingSearchFocus && !introRunning) $("#recipe-detail h1")?.focus({ preventScroll: true });
+  }
+  if (pendingSearchFocus) {
+    pendingSearchFocus = false;
+    $("#library-search")?.focus({ preventScroll: true });
   }
 }
 
@@ -1006,113 +1028,18 @@ function renderRecipeCard(recipe, showCategory) {
       <strong class="card-title">${escapeHtml(recipe.name)}</strong>
       ${recipe.description ? `<span class="card-description">${escapeHtml(recipe.description)}</span>` : ""}
       <span class="card-meta">
-        <span><span aria-hidden="true">◷</span> ${escapeHtml(time || "Tijd onbekend")}</span>
-        <span><span aria-hidden="true">♙</span> ${formatNumber(servings)} ${servings === 1 ? "portie" : "porties"}</span>
-        <span><span aria-hidden="true">☷</span> ${recipe.ingredients.length} ingr.</span>
+        <span>${icon("clock")}${escapeHtml(time || "Tijd onbekend")}</span>
+        <span>${icon("users")}${formatNumber(servings)} ${servings === 1 ? "portie" : "porties"}</span>
+        <span>${icon("basket")}${recipe.ingredients.length} ingr.</span>
       </span>
     </span>
   </a>`;
 }
 
-function renderHome() {
-  setPageTheme("default");
-  const recipes = state.recipes;
-  const categories = CATEGORIES.filter(category => category.name !== "Alle recepten");
-  const usedCategories = categories.filter(category => recipes.some(recipe => recipe.category === category.name));
-  const withImage = recipes.filter(recipe => recipe.image).length;
-  const withPrices = recipes.filter(recipe => recipe.ingredients.some(item => item.product?.price !== null && item.product?.price !== undefined)).length;
-  const tiles = categories.map(category => {
-    const items = recipesInCategory(category.name);
-    const images = items.filter(recipe => recipe.image).slice(0, 3);
-    return `<a class="category-tile${items.length ? "" : " is-empty"}" href="${categoryHash(category.name)}">
-      <span class="tile-media tile-media-${Math.max(1, images.length)}">
-        ${images.length ? images.map(recipe => recipeImageMarkup(recipe.image, "", "tile-image")).join("") : `<span class="tile-icon" aria-hidden="true">${category.icon}</span>`}
-      </span>
-      <span class="tile-body">
-        <span class="tile-heading"><strong>${escapeHtml(category.name)}</strong><span class="tile-count">${items.length} ${items.length === 1 ? "gerecht" : "gerechten"}</span></span>
-        ${items.length
-          ? `<span class="tile-recipes">${items.slice(0, 4).map(recipe => `<span>${escapeHtml(recipe.name)}</span>`).join("")}${items.length > 4 ? `<span class="tile-more">+ ${items.length - 4} meer</span>` : ""}</span>`
-          : '<span class="tile-empty">Nog leeg</span>'}
-      </span>
-    </a>`;
-  }).join("");
-  $("#recipe-detail").innerHTML = `
-    <section class="home">
-      <header class="home-hero">
-        <div>
-          <p class="overline">JOUW KOOKBOEK</p>
-          <h1 class="detail-title" tabindex="-1">Keuken</h1>
-          <p class="detail-description">${recipes.length
-            ? `Je hebt <strong>${recipes.length} ${recipes.length === 1 ? "gerecht" : "gerechten"}</strong> in <strong>${usedCategories.length} van de ${categories.length} categorieën</strong>.`
-            : "Je kookboek is nog leeg. Voeg je eerste recept toe of haal er een uit een foto."}</p>
-        </div>
-        <div class="home-actions">
-          <button class="button button-primary" type="button" data-action="new"><span class="button-plus">+</span> Nieuw recept</button>
-          <button class="button button-light" type="button" data-action="ai-import"><span aria-hidden="true">✦</span> Recept uit foto of tekst</button>
-        </div>
-      </header>
-      <div class="home-stats">
-        <div><strong>${recipes.length}</strong><span>gerechten</span></div>
-        <div><strong>${usedCategories.length}</strong><span>categorieën in gebruik</span></div>
-        <div><strong>${withImage}</strong><span>met afbeelding</span></div>
-        <div><strong>${withPrices}</strong><span>met prijzen</span></div>
-      </div>
-      ${renderHomePlanner()}
-      <div class="section-title-row home-section-title"><h2>Categorieën</h2><a class="text-link" href="${categoryHash("Alle recepten")}">Alle gerechten bekijken →</a></div>
-      <div class="category-grid">${tiles}</div>
-    </section>`;
-}
-
-function renderHomePlanner() {
-  const week = weekStartOf(todayIso());
-  const entries = menuForWeek(week);
-  const list = buildShoppingList(week);
-  const saved = state.shopping[week];
-  const open = list.items.filter(item => !saved?.checked.includes(item.key)).length + (saved?.extras.filter(item => !item.checked).length || 0);
-  const today = entries.filter(entry => entry.date === todayIso()).map(entry => recipeById(entry.recipeId).name);
-  return `<div class="home-planner">
-    <a class="planner-card" href="#/weekmenu">
-      <span class="planner-icon" aria-hidden="true">▦</span>
-      <span class="planner-text"><strong>Weekmenu</strong><small>${entries.length
-        ? `${entries.length} ${entries.length === 1 ? "maaltijd" : "maaltijden"} deze week${today.length ? ` · vandaag: ${escapeHtml(today.join(", "))}` : ""}`
-        : "Nog niets gepland voor deze week"}</small></span>
-      <span class="planner-arrow" aria-hidden="true">→</span>
-    </a>
-    <a class="planner-card" href="#/boodschappen">
-      <span class="planner-icon" aria-hidden="true">☑</span>
-      <span class="planner-text"><strong>Boodschappenlijst</strong><small>${list.items.length || saved?.extras.length
-        ? `${open} nog te halen${list.spend ? ` · ${formatMoney(list.spend)}` : ""}`
-        : "Vult zich vanzelf vanuit het weekmenu"}</small></span>
-      <span class="planner-arrow" aria-hidden="true">→</span>
-    </a>
-  </div>`;
-}
-
-function renderCategoryPage(name) {
-  setPageTheme("default");
-  const items = recipesInCategory(name);
-  const all = name === "Alle recepten";
-  $("#recipe-detail").innerHTML = `
-    <nav class="detail-breadcrumb" aria-label="Kruimelpad"><a href="#/">Keuken</a><span aria-hidden="true">›</span><span aria-current="page">${escapeHtml(name)}</span></nav>
-    <header class="detail-heading page-heading">
-      <div class="detail-title-group">
-        <span class="category-label">${all ? "Overzicht" : "Categorie"}</span>
-        <h1 class="detail-title" tabindex="-1">${escapeHtml(name)}</h1>
-        <p class="detail-description">${items.length} ${items.length === 1 ? "gerecht" : "gerechten"}</p>
-      </div>
-      <div class="detail-actions">
-        <button class="icon-action" type="button" data-action="ai-import"><span aria-hidden="true">✦</span><span>Uit foto</span></button>
-        <button class="icon-action" type="button" data-action="new-in-category"><span aria-hidden="true">+</span><span>Nieuw recept</span></button>
-      </div>
-    </header>
-    <div class="recipe-grid">
-      ${items.map(recipe => renderRecipeCard(recipe, all)).join("")}
-      <button type="button" class="recipe-card add-card" data-action="new-in-category"><span class="add-card-mark" aria-hidden="true">+</span><strong>${all ? "Nieuw recept" : `Nieuw recept in ${escapeHtml(name.toLocaleLowerCase("nl"))}`}</strong></button>
-    </div>`;
-}
-
 function renderDetail() {
-  if (route.page === "category") return renderCategoryPage(route.category);
+  if (route.page === "library") return renderLibrary("Alle recepten");
+  if (route.page === "category") return renderLibrary(route.category);
+  if (route.page === "pantry") return renderPantryPage();
   if (route.page === "menu") return renderWeekMenu(route.week);
   if (route.page === "shopping") return renderShoppingPage(route.week);
   if (route.page !== "recipe") return renderHome();
@@ -1135,7 +1062,7 @@ function renderDetail() {
   const partyText = partyFactText(recipe);
   const costText = costFactText(recipe);
   $("#recipe-detail").innerHTML = `
-    <nav class="detail-breadcrumb" aria-label="Kruimelpad"><a href="#/">Keuken</a><span aria-hidden="true">›</span><a href="${categoryHash(recipe.category)}">${escapeHtml(recipe.category)}</a><span aria-hidden="true">›</span><span aria-current="page">${escapeHtml(recipe.name)}</span></nav>
+    <nav class="detail-breadcrumb" aria-label="Kruimelpad"><a href="#/recepten">Recepten</a><span aria-hidden="true">›</span><a href="${categoryHash(recipe.category)}">${escapeHtml(recipe.category)}</a><span aria-hidden="true">›</span><span aria-current="page">${escapeHtml(recipe.name)}</span></nav>
     <header class="detail-heading">
       <div class="detail-title-group">
         <span class="category-label">${escapeHtml(recipe.category)}</span>
@@ -1143,25 +1070,25 @@ function renderDetail() {
         ${recipe.description ? `<p class="detail-description">${escapeHtml(recipe.description)}</p>` : ""}
       </div>
       <div class="detail-actions" aria-label="Receptacties">
-        <button class="icon-action" data-action="cook" title="Start kookstand"><span aria-hidden="true">▷</span><span>Kookstand</span></button>
-        <button class="icon-action" data-action="add-to-menu" title="Op het weekmenu zetten"><span aria-hidden="true">▦</span><span>Op weekmenu</span></button>
-        <button class="icon-action" data-action="edit" title="Recept bewerken"><span aria-hidden="true">✎</span><span>Bewerken</span></button>
-        <button class="icon-action danger" data-action="delete" title="Recept verwijderen"><span aria-hidden="true">⌫</span><span>Verwijderen</span></button>
+        <button class="icon-action is-primary" data-action="cook" title="Start kookstand">${icon("play")}<span>Kookstand</span></button>
+        <button class="icon-action" data-action="add-to-menu" title="Op het weekmenu zetten">${icon("calendar")}<span>Op weekmenu</span></button>
+        <button class="icon-action" data-action="edit" title="Recept bewerken">${icon("edit")}<span>Bewerken</span></button>
+        <button class="icon-action danger" data-action="delete" title="Recept verwijderen">${icon("trash")}<span>Verwijderen</span></button>
       </div>
     </header>
     <div class="hero-image">${recipeImageMarkup(recipe.image, `Afbeelding bij ${recipe.name}`)}</div>
     <div class="recipe-facts">
       <div class="fact-wrap time-fact${view.timeOpen ? " open" : ""}">
         <button type="button" class="fact fact-button" data-fact="time" aria-expanded="${view.timeOpen}" aria-controls="time-breakdown">
-          <span class="fact-icon" aria-hidden="true">◷</span><span class="fact-text"><strong>${escapeHtml(recipeTimeLabel(recipe) || "Niet ingevuld")}</strong><small>Totale tijd · uitsplitsing</small></span><span class="fact-chevron" aria-hidden="true">⌄</span>
+          <span class="fact-icon" aria-hidden="true">${icon("clock")}</span><span class="fact-text"><strong>${escapeHtml(recipeTimeLabel(recipe) || "Niet ingevuld")}</strong><small>Totale tijd · uitsplitsing</small></span><span class="fact-chevron" aria-hidden="true">⌄</span>
         </button>
         <div class="fact-popover" id="time-breakdown" role="region" aria-label="Uitsplitsing van de tijd">${renderTimeBreakdown(recipe)}</div>
       </div>
       <button type="button" class="fact fact-button" data-fact="party" aria-expanded="${view.partyOpen}" aria-controls="party-panel">
-        <span class="fact-icon" aria-hidden="true">♙</span><span class="fact-text"><strong id="party-fact-value">${escapeHtml(partyText.value)}</strong><small id="party-fact-note">${escapeHtml(partyText.note)}</small></span><span class="fact-chevron" aria-hidden="true">⌄</span>
+        <span class="fact-icon" aria-hidden="true">${icon("users")}</span><span class="fact-text"><strong id="party-fact-value">${escapeHtml(partyText.value)}</strong><small id="party-fact-note">${escapeHtml(partyText.note)}</small></span><span class="fact-chevron" aria-hidden="true">⌄</span>
       </button>
       <button type="button" class="fact fact-button" data-fact="cost" aria-expanded="${view.costOpen}" aria-controls="cost-panel">
-        <span class="fact-icon" aria-hidden="true">☷</span><span class="fact-text"><strong id="cost-fact-value">${escapeHtml(costText.value)}</strong><small id="cost-fact-note">${escapeHtml(costText.note)}</small></span><span class="fact-chevron" aria-hidden="true">⌄</span>
+        <span class="fact-icon" aria-hidden="true">${icon("euro")}</span><span class="fact-text"><strong id="cost-fact-value">${escapeHtml(costText.value)}</strong><small id="cost-fact-note">${escapeHtml(costText.note)}</small></span><span class="fact-chevron" aria-hidden="true">⌄</span>
       </button>
     </div>
     <section class="fact-panel party-panel" id="party-panel" aria-labelledby="party-title"${view.partyOpen ? "" : " hidden"}>${renderPartyPanel(recipe)}</section>
@@ -1182,9 +1109,8 @@ function renderDetail() {
 }
 
 function renderApp() {
-  renderCategories();
-  renderRecipeList();
   renderDetail();
+  updateNav();
   hydrateRecipeImages();
 }
 
@@ -1486,13 +1412,11 @@ async function saveRecipeFromForm(event) {
   state.activeRecipeId = recipe.id;
   activeCategory = "Alle recepten";
   searchQuery = "";
-  $("#search-input").value = "";
   if (!saveState()) {
     state.recipes = previousRecipes;
     state.activeRecipeId = previousActiveRecipeId;
     activeCategory = previousCategory;
     searchQuery = previousSearchQuery;
-    $("#search-input").value = previousSearchQuery;
     if (storedImageId) {
       deleteStoredImage(storedImageId).catch(error => console.error("Keukenmaat kon een niet-opgeslagen afbeelding niet opruimen.", error));
     }
@@ -1536,8 +1460,8 @@ function deleteCurrentRecipe() {
   }
 }
 
-function openCookingMode() {
-  const recipe = recipeById(state.activeRecipeId);
+function openCookingMode(recipeId = state.activeRecipeId) {
+  const recipe = recipeById(recipeId);
   if (!recipe) return;
   if (!recipe.steps.length) {
     showToast("Voeg eerst bereidingsstappen toe aan dit recept.");
@@ -1610,12 +1534,13 @@ async function exportBackup() {
     }));
     const backup = {
       app: "Keukenmaat",
-      version: 3,
+      version: 4,
       exportedAt: new Date().toISOString(),
       recipes: state.recipes,
       settings: state.settings,
       menu: state.menu,
       shopping: state.shopping,
+      pantry: state.pantry,
       images
     };
     const blob = new Blob([JSON.stringify(backup, null, 2)], { type: "application/json" });
@@ -1684,17 +1609,17 @@ async function importBackup(file) {
       state.menu = normalizeMenu(parsed.menu);
       state.shopping = normalizeShopping(parsed.shopping);
     }
+    // Houdbaarheid uit de reservekopie; oudere kopieën laten de huidige lijst staan.
+    if (!Array.isArray(parsed) && Array.isArray(parsed.pantry)) state.pantry = normalizePantry(parsed.pantry);
     state.menu = state.menu.filter(entry => state.recipes.some(recipe => recipe.id === entry.recipeId));
     view = { recipeId: null };
     activeCategory = "Alle recepten";
     searchQuery = "";
-    $("#search-input").value = "";
     if (!saveState()) {
       state = previousState;
       view = { recipeId: null };
       activeCategory = previousCategory;
       searchQuery = previousSearchQuery;
-      $("#search-input").value = previousSearchQuery;
       for (const id of createdImageIds) {
         await deleteStoredImage(id).catch(error => console.error("Keukenmaat kon een niet-geïmporteerde afbeelding niet opruimen.", error));
       }
@@ -1722,83 +1647,25 @@ async function importBackup(file) {
   }
 }
 
-function openSidebar() {
-  const sidebar = $("#recipe-sidebar");
-  sidebar.inert = false;
-  sidebar.setAttribute("aria-hidden", "false");
-  sidebar.classList.add("open");
-  $("#sidebar-scrim").classList.add("visible");
-  $("#open-sidebar").setAttribute("aria-expanded", "true");
-  requestAnimationFrame(() => {
-    if (sidebar.classList.contains("open")) $("#close-sidebar").focus();
-  });
-}
-
-function closeSidebar() {
-  const sidebar = $("#recipe-sidebar");
-  if (!sidebar.classList.contains("open")) return;
-  sidebar.classList.remove("open");
-  sidebar.setAttribute("aria-hidden", "true");
-  sidebar.inert = true;
-  $("#sidebar-scrim").classList.remove("visible");
-  $("#open-sidebar").setAttribute("aria-expanded", "false");
-  $("#open-sidebar").focus();
-}
-
 function requestRecipeDialogClose() {
   const hasChanges = currentFormSnapshot() !== initialFormSnapshot;
   if (hasChanges && !confirm("Je hebt wijzigingen die nog niet zijn opgeslagen. Wil je het venster sluiten en deze wijzigingen verliezen?")) return;
   $("#recipe-dialog").close();
 }
 
-function handleSidebarKeydown(event) {
-  const sidebar = $("#recipe-sidebar");
-  if (!sidebar.classList.contains("open")) return;
-  if (event.key === "Escape") {
-    event.preventDefault();
-    closeSidebar();
-    return;
-  }
-  if (event.key !== "Tab") return;
-  const focusable = $$("button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), a[href]", sidebar)
-    .filter(element => !element.hidden && element.getClientRects().length > 0);
-  const first = focusable[0];
-  const last = focusable[focusable.length - 1];
-  if (event.shiftKey && document.activeElement === first) {
-    event.preventDefault();
-    last.focus();
-  } else if (!event.shiftKey && document.activeElement === last) {
-    event.preventDefault();
-    first.focus();
-  }
-}
-
 function bindEvents() {
-  $("#category-nav").addEventListener("click", event => {
-    const button = event.target.closest("[data-category]");
-    if (!button) return;
-    activeCategory = button.dataset.category;
-    closeSidebar();
-    navigate(categoryHash(activeCategory));
-  });
-  $("#recipe-list").addEventListener("click", event => {
-    const button = event.target.closest("[data-recipe-id]");
-    if (!button) return;
-    closeSidebar();
-    navigate(recipeHash(button.dataset.recipeId));
-  });
-  $(".sidebar-nav").addEventListener("click", event => {
-    if (event.target.closest("[data-sidebar-link]")) closeSidebar();
-  });
-  $("#search-input").addEventListener("input", event => {
-    searchQuery = event.target.value;
-    renderRecipeList();
-  });
   $("#recipe-detail").addEventListener("click", event => {
     const action = event.target.closest("[data-action]")?.dataset.action;
     if (action === "new") openRecipeForm();
     if (action === "edit") openRecipeForm(recipeById(state.activeRecipeId));
     if (action === "cook") openCookingMode();
+    if (action === "cook-recipe") openCookingMode(event.target.closest("[data-action]").dataset.recipeId);
+    if (action === "plan-today") openPickerDialog(todayIso());
+    if (action === "search") openSearch();
+    if (route.page === "pantry") {
+      handlePantryClick(event);
+      return;
+    }
     if (action === "delete") deleteCurrentRecipe();
     if (action === "ai-import") openAiDialog();
     if (action === "add-to-menu") openDayDialog(recipeById(state.activeRecipeId));
@@ -1960,13 +1827,13 @@ function bindEvents() {
     const file = event.target.files?.[0];
     if (file) importBackup(file);
   });
-  $("#open-sidebar").addEventListener("click", openSidebar);
-  $("#close-sidebar").addEventListener("click", closeSidebar);
-  $("#sidebar-scrim").addEventListener("click", closeSidebar);
-  $("#recipe-sidebar").addEventListener("keydown", handleSidebarKeydown);
   document.addEventListener("keydown", event => {
-    if (event.key === "Escape" && !anyDialogOpen() &&
-        !$("#recipe-sidebar").classList.contains("open")) {
+    if (event.key === "Escape" && introRunning) {
+      event.preventDefault();
+      finishIntro();
+      return;
+    }
+    if (event.key === "Escape" && !anyDialogOpen()) {
       const openInfo = event.target.closest?.(".ingredient-item.info-open");
       if (openInfo) {
         const button = $(".ingredient-info-button", openInfo);
@@ -1995,15 +1862,9 @@ function bindEvents() {
       $("#cook-dialog").close();
       return;
     }
-    if (event.key === "Escape" && $("#recipe-sidebar").classList.contains("open")) {
+    if (event.key === "/" && !event.target.matches("input,textarea,select") && !anyDialogOpen() && !introRunning) {
       event.preventDefault();
-      closeSidebar();
-      return;
-    }
-    if (event.key === "/" && !event.target.matches("input,textarea,select") && !anyDialogOpen()) {
-      event.preventDefault();
-      openSidebar();
-      requestAnimationFrame(() => $("#search-input").focus());
+      openSearch();
     }
     if ($("#cook-dialog").open && event.key === "ArrowRight") {
       cookingStepIndex = Math.min(recipeById(cookingRecipeId).steps.length, cookingStepIndex + 1);
@@ -2020,6 +1881,7 @@ function bindEvents() {
     $("#install-button").hidden = false;
   });
   $("#install-button").addEventListener("click", async () => {
+    if ($("#more-dialog").open) $("#more-dialog").close();
     if (!deferredInstallPrompt) {
       showToast("Gebruik het menu van je browser en kies 'Installeren' of 'Toevoegen aan startscherm'.");
       return;
@@ -2499,6 +2361,7 @@ function addMenuEntry(recipe, date, servings) {
   const entry = { id: createEntryId("meal"), date, recipeId: recipe.id, servings: Math.max(0.25, Math.min(500, Math.round(servings * 100) / 100)) };
   state.menu.push(entry);
   saveState();
+  updateNav();
   return entry;
 }
 
@@ -2540,7 +2403,7 @@ function buildShoppingList(start) {
       if (!group) {
         group = {
           key, name: capitalize(baseName), product: packOk ? product : null, store: product?.store || "",
-          packOk, dimension: need.dimension, measurable, neededBase: 0, unitAmount: 0, units: new Set(), uses: []
+          packOk, dimension: need.dimension, measurable, neededBase: 0, unitAmount: 0, units: new Set(), uses: [], useDates: []
         };
         if (packOk) group.packBase = product.packSize * pack.factor;
         groups.set(key, group);
@@ -2552,6 +2415,7 @@ function buildShoppingList(start) {
         group.units.add(String(item.unit || "").trim().toLocaleLowerCase("nl"));
       }
       group.uses.push(`${recipe.name} (${dayName(entry.date).slice(0, 2)})`);
+      group.useDates.push({ recipeId: recipe.id, date: entry.date });
     }
   }
   const items = [...groups.values()].map(group => {
@@ -2562,6 +2426,7 @@ function buildShoppingList(start) {
         ? `${formatNumber(group.unitAmount)} ${[...group.units][0] || (group.unitAmount === 1 ? "stuk" : "stuks")}`
         : formatBaseQuantity(group.neededBase, group.dimension);
     group.uses = [...new Set(group.uses)];
+    group.useDates = group.useDates.filter((use, index, all) => all.findIndex(other => other.recipeId === use.recipeId && other.date === use.date) === index);
     return group;
   });
   const storesMap = new Map();
@@ -2588,9 +2453,9 @@ function weekNav(page, start) {
   const base = page === "menu" ? "#/weekmenu" : "#/boodschappen";
   const isCurrent = start === weekStartOf(todayIso());
   return `<div class="week-nav" role="group" aria-label="Week kiezen">
-    <a class="icon-action" href="${base}/${addDays(start, -7)}" aria-label="Vorige week" title="Vorige week">‹</a>
+    <a class="icon-action" href="${base}/${addDays(start, -7)}" aria-label="Vorige week" title="Vorige week">${icon("left")}</a>
     <span class="week-label">${weekLabel(start)}</span>
-    <a class="icon-action" href="${base}/${addDays(start, 7)}" aria-label="Volgende week" title="Volgende week">›</a>
+    <a class="icon-action" href="${base}/${addDays(start, 7)}" aria-label="Volgende week" title="Volgende week">${icon("right")}</a>
     ${isCurrent ? "" : `<a class="button button-light week-today" href="${base}">Deze week</a>`}
   </div>`;
 }
@@ -2617,25 +2482,25 @@ function renderWeekMenu(start) {
             <span class="meal-unit">porties</span>
             <button type="button" class="person-remove" data-meal-remove="${entry.id}" data-meal-date="${date}" aria-label="${escapeHtml(recipe.name)} van ${dayLabel(date)} halen" title="Weghalen">×</button>
           </span>
+          ${mealWarnings(entry)}
         </li>`;
       }).join("")}</ul>` : '<p class="day-empty">Nog niets gepland</p>'}
       <button type="button" class="add-meal" data-meal-add="${date}">+ Gerecht</button>
     </section>`;
   }).join("");
   $("#recipe-detail").innerHTML = `
-    <nav class="detail-breadcrumb" aria-label="Kruimelpad"><a href="#/">Keuken</a><span aria-hidden="true">›</span><span aria-current="page">Weekmenu</span></nav>
     <header class="detail-heading page-heading">
       <div class="detail-title-group">
-        <span class="category-label">Planning</span>
+        <p class="overline">Planning</p>
         <h1 class="detail-title" tabindex="-1">Weekmenu</h1>
-        <p class="detail-description">Plan per dag wat jullie eten. Het aantal porties start op jullie huishouden en is per maaltijd aan te passen.</p>
+        <p class="detail-description">Per dag plannen; porties per maaltijd aan te passen.</p>
       </div>
     </header>
     ${weekNav("menu", start)}
     <div class="planner-summary">
       <span><strong>${entries.length}</strong> ${entries.length === 1 ? "maaltijd" : "maaltijden"} gepland</span>
       <span>${list.spend ? `Boodschappen <strong>${formatMoney(list.spend)}</strong> aan hele verpakkingen` : "Nog geen prijzen om mee te rekenen"}</span>
-      <a class="button button-primary" href="#/boodschappen/${start}">Boodschappenlijst →</a>
+      <a class="button button-primary" href="#/boodschappen/${start}">Boodschappenlijst ${icon("arrow")}</a>
     </div>
     <div class="week-grid">${days}</div>`;
 }
@@ -2662,12 +2527,14 @@ function renderShoppingPage(start) {
         <span class="shop-main"><strong>${title}</strong><small>${details.join(" · ")}</small></span>
         <span class="shop-price">${item.packOk ? formatMoney(item.spend) : ""}</span>
       </label>
+      ${isChecked ? expiryChip(pantryFor(start, item.key), item.key, item.name) : ""}
     </li>`;
   };
   const extras = `<section class="shop-store" aria-labelledby="shop-extra">
       <h2 id="shop-extra">Zelf toegevoegd</h2>
       ${saved.extras.length ? `<ul class="shop-list">${saved.extras.map(item => `<li class="shop-item${item.checked ? " is-checked" : ""}">
         <label><input type="checkbox" data-extra-check="${escapeHtml(item.id)}"${item.checked ? " checked" : ""}><span class="shop-main"><strong>${escapeHtml(item.text)}</strong></span></label>
+        ${item.checked ? expiryChip(pantryFor(start, `extra:${item.id}`), `extra:${item.id}`, item.text) : ""}
         <button type="button" class="person-remove no-print" data-extra-remove="${escapeHtml(item.id)}" aria-label="${escapeHtml(item.text)} verwijderen" title="Verwijderen">×</button>
       </li>`).join("")}</ul>` : ""}
       <form class="extra-form no-print" data-extra-form>
@@ -2676,28 +2543,27 @@ function renderShoppingPage(start) {
       </form>
     </section>`;
   $("#recipe-detail").innerHTML = `
-    <nav class="detail-breadcrumb no-print" aria-label="Kruimelpad"><a href="#/">Keuken</a><span aria-hidden="true">›</span><a href="#/weekmenu/${start}">Weekmenu</a><span aria-hidden="true">›</span><span aria-current="page">Boodschappen</span></nav>
     <header class="detail-heading page-heading">
       <div class="detail-title-group">
-        <span class="category-label no-print">Planning</span>
+        <p class="overline no-print">Planning</p>
         <h1 class="detail-title" tabindex="-1">Boodschappenlijst</h1>
         <p class="detail-description">${list.entries.length
           ? `${weekLabel(start)} · voor ${list.entries.length} ${list.entries.length === 1 ? "maaltijd" : "maaltijden"} uit het weekmenu. Gelijke ingrediënten zijn samengevoegd.`
           : "Er staat deze week nog niets op het weekmenu."}</p>
       </div>
       <div class="detail-actions no-print">
-        <button class="icon-action" type="button" data-shop-action="share"><span aria-hidden="true">⇪</span><span>Delen of kopiëren</span></button>
-        <button class="icon-action" type="button" data-shop-action="print"><span aria-hidden="true">⎙</span><span>Afdrukken</span></button>
+        <button class="icon-action" type="button" data-shop-action="share">${icon("share")}<span>Delen of kopiëren</span></button>
+        <button class="icon-action" type="button" data-shop-action="print">${icon("print")}<span>Afdrukken</span></button>
       </div>
     </header>
     <div class="no-print">${weekNav("shopping", start)}</div>
+    ${shopToolbar(done, total, list)}
     ${list.entries.length ? `
     <div class="cost-summary shop-summary">
       <div class="cost-tile cost-tile-main"><span>Te kopen</span><strong>${formatMoney(list.spend)}</strong><small>hele verpakkingen</small></div>
       <div class="cost-tile"><span>Verbruikt</span><strong>≈ ${formatMoney(list.used)}</strong><small>gaat in de maaltijden</small></div>
       <div class="cost-tile"><span>Over</span><strong>≈ ${formatMoney(list.leftover)}</strong><small>blijft in de verpakking</small></div>
     </div>
-    <p class="shop-progress no-print" aria-live="polite">${done} van ${total} afgevinkt${list.unpriced ? ` · ${list.unpriced} ${list.unpriced === 1 ? "item heeft" : "items hebben"} geen prijs en ${list.unpriced === 1 ? "telt" : "tellen"} niet mee in het bedrag` : ""}</p>
     ${list.stores.map(store => `<section class="shop-store" aria-label="${escapeHtml(store.name)}">
       <h2>${escapeHtml(store.name)}${store.spend ? `<small>${formatMoney(store.spend)}</small>` : ""}</h2>
       <ul class="shop-list">${store.items.map(renderItem).join("")}</ul>
@@ -2750,6 +2616,7 @@ function refreshPlanner(focusSelector = null) {
     ? (active.id ? `#${active.id}` : active.tagName.toLowerCase() + [...active.attributes].filter(a => a.name.startsWith("data-")).map(a => `[${a.name}="${CSS.escape(a.value)}"]`).join(""))
     : null);
   renderDetail();
+  updateNav();
   hydrateRecipeImages();
   if (selector) $(selector)?.focus({ preventScroll: true });
 }
@@ -2779,6 +2646,10 @@ function handlePlannerClick(event) {
     saveState();
     refreshPlanner("[data-extra-form] input");
   }
+  const expiryEdit = event.target.closest("[data-expiry-edit]");
+  if (expiryEdit) openPantryEdit(expiryEdit.dataset.expiryEdit, `[data-expiry-edit="${CSS.escape(expiryEdit.dataset.expiryEdit)}"]`);
+  const expiryNew = event.target.closest("[data-expiry-new]");
+  if (expiryNew) openExpiryForShop(route.week, expiryNew.dataset.expiryNew, "add");
   const shopAction = event.target.closest("[data-shop-action]")?.dataset.shopAction;
   if (shopAction === "print") window.print();
   if (shopAction === "share") shareShoppingList(route.week);
@@ -2862,19 +2733,34 @@ function bindPlanner() {
     if (route.page !== "menu" && route.page !== "shopping") return;
     const target = event.target;
     if (target.matches("[data-shop-check]")) {
-      const saved = shoppingState(route.week);
+      const week = route.week;
+      const key = target.dataset.shopCheck;
+      const saved = shoppingState(week);
       const set = new Set(saved.checked);
-      if (target.checked) set.add(target.dataset.shopCheck);
-      else set.delete(target.dataset.shopCheck);
+      if (target.checked) set.add(key);
+      else set.delete(key);
       saved.checked = [...set];
+      // Weer uitgevinkt: dan is het ook niet gekocht.
+      const removed = target.checked ? null : removePantryFor(week, key);
       saveState();
       refreshPlanner();
+      if (removed) showToast(`Houdbaarheid van ${removed.name} weggehaald.`);
+      if (target.checked && state.settings.askExpiry) openExpiryForShop(week, key, "ask");
     }
     if (target.matches("[data-extra-check]")) {
-      const item = shoppingState(route.week).extras.find(extra => extra.id === target.dataset.extraCheck);
+      const week = route.week;
+      const item = shoppingState(week).extras.find(extra => extra.id === target.dataset.extraCheck);
       if (item) item.checked = target.checked;
+      const removed = item && !target.checked ? removePantryFor(week, `extra:${item.id}`) : null;
       saveState();
       refreshPlanner();
+      if (removed) showToast(`Houdbaarheid van ${removed.name} weggehaald.`);
+      if (item && target.checked && state.settings.askExpiry) openExpiryForShop(week, `extra:${item.id}`, "ask");
+    }
+    if (target.matches("[data-ask-expiry]")) {
+      state.settings.askExpiry = target.checked;
+      saveState();
+      showToast(target.checked ? "Bij afvinken wordt naar de houdbaarheid gevraagd." : "Houdbaarheid wordt niet meer gevraagd bij afvinken.");
     }
     if (target.matches("[data-meal-servings]")) {
       const entry = state.menu.find(item => item.id === target.dataset.mealServings);
@@ -2896,6 +2782,740 @@ function bindPlanner() {
   });
 }
 
+/* ======================================================================
+   Herinrichting: navigatie, beginscherm, recepten, voorraad en intro
+   ====================================================================== */
+
+let pendingSearchFocus = false;
+const introTimers = [];
+let introRunning = false;
+let introReplay = false;
+
+function updateNav() {
+  const sections = { home: "home", library: "recipes", category: "recipes", recipe: "recipes", menu: "menu", shopping: "shopping", pantry: "pantry" };
+  const current = sections[route.page] || "home";
+  for (const link of $$(".app-nav [data-nav]")) {
+    if (link.dataset.nav === current) link.setAttribute("aria-current", "page");
+    else link.removeAttribute("aria-current");
+  }
+  setBadge($("#nav-shop-badge"), shopOpenCount(weekStartOf(todayIso())), "nog te halen");
+  setBadge($("#nav-pantry-badge"), pantryOverview().attention, "let op houdbaarheid");
+}
+
+function setBadge(element, count, label) {
+  if (!element) return;
+  element.hidden = !count;
+  element.innerHTML = count ? `<span class="sr-only">, ${label}: </span>${count > 99 ? "99+" : count}` : "";
+}
+
+function shopOpenCount(week, list = buildShoppingList(week)) {
+  const saved = state.shopping[week];
+  const checked = new Set(saved?.checked || []);
+  return list.items.filter(item => !checked.has(item.key)).length + (saved?.extras.filter(item => !item.checked).length || 0);
+}
+
+function openSearch() {
+  if (route.page === "library" || route.page === "category") {
+    const input = $("#library-search");
+    input?.focus();
+    input?.select();
+    return;
+  }
+  pendingSearchFocus = true;
+  navigate("#/recepten");
+}
+
+function greeting() {
+  const hour = new Date().getHours();
+  if (hour < 6) return "Goedenacht";
+  if (hour < 12) return "Goedemorgen";
+  if (hour < 18) return "Goedemiddag";
+  return "Goedenavond";
+}
+
+function longDate(value) {
+  return parseIsoDate(value).toLocaleDateString("nl-NL", { weekday: "long", day: "numeric", month: "long" });
+}
+
+function plateMarkup(recipe) {
+  return `<span class="plate">${recipeImageMarkup(recipe?.image, "", "plate-image")}</span>`;
+}
+
+/* ---------- Beginscherm ---------- */
+
+function renderSpotlight(today) {
+  const todayMeals = state.menu.filter(entry => entry.date === today && recipeById(entry.recipeId));
+  const upcoming = state.menu
+    .filter(entry => entry.date > today && recipeById(entry.recipeId))
+    .sort((a, b) => a.date.localeCompare(b.date))[0];
+  let recipe = null;
+  let overline;
+  let title;
+  let meta = [];
+  let more = "";
+  let actions;
+  let caption = "";
+  if (todayMeals.length) {
+    const entry = todayMeals[0];
+    recipe = recipeById(entry.recipeId);
+    overline = "Vandaag op het menu";
+    title = `<a href="${recipeHash(recipe.id)}">${escapeHtml(recipe.name)}</a>`;
+    meta = [["users", `${formatNumber(entry.servings)} ${entry.servings === 1 ? "portie" : "porties"}`], ["clock", recipeTimeLabel(recipe)]];
+    if (todayMeals.length > 1) {
+      more = `<p class="spotlight-more">Ook vandaag: ${todayMeals.slice(1).map(item => `<a href="${recipeHash(item.recipeId)}">${escapeHtml(recipeById(item.recipeId).name)}</a>`).join(", ")}</p>`;
+    }
+    actions = `<button class="button button-primary" type="button" data-action="cook-recipe" data-recipe-id="${escapeHtml(recipe.id)}">${icon("play")} Kookstand</button>
+      <a class="button button-light" href="${recipeHash(recipe.id)}">Recept openen</a>`;
+  } else if (upcoming) {
+    recipe = recipeById(upcoming.recipeId);
+    overline = "Eerstvolgend op het menu";
+    title = `<a href="${recipeHash(recipe.id)}">${escapeHtml(recipe.name)}</a>`;
+    meta = [["calendar", capitalize(dayLabel(upcoming.date))], ["users", `${formatNumber(upcoming.servings)} ${upcoming.servings === 1 ? "portie" : "porties"}`]];
+    actions = `<button class="button button-primary" type="button" data-action="plan-today">${icon("plus")} Gerecht voor vandaag</button>
+      <a class="button button-light" href="#/weekmenu">Weekmenu</a>`;
+  } else if (state.recipes.length) {
+    recipe = state.recipes.find(item => item.image) || state.recipes[0];
+    overline = "Vandaag nog niets gepland";
+    title = "Wat staat er vandaag op het menu?";
+    actions = `<button class="button button-primary" type="button" data-action="plan-today">${icon("plus")} Gerecht plannen</button>
+      <a class="button button-light" href="#/recepten">Recepten bekijken</a>`;
+    caption = `Uit je receptenboek: ${recipe.name}`;
+  } else {
+    overline = "Welkom";
+    title = "Je keuken is nog leeg";
+    actions = `<button class="button button-primary" type="button" data-action="new">${icon("plus")} Eerste recept</button>
+      <button class="button button-light" type="button" data-action="ai-import">${icon("spark")} Uit foto of tekst</button>`;
+  }
+  const metaHtml = meta.filter(([, text]) => text).map(([name, text]) => `<span>${icon(name)}${escapeHtml(text)}</span>`).join("");
+  return `<section class="spotlight" aria-labelledby="spotlight-title">
+    <div class="spotlight-text">
+      <p class="overline">${overline}</p>
+      <h2 class="spotlight-title" id="spotlight-title">${title}</h2>
+      ${metaHtml ? `<p class="spotlight-meta">${metaHtml}</p>` : ""}
+      ${more}
+      <div class="spotlight-actions">${actions}</div>
+    </div>
+    ${recipe
+      ? `<a class="spotlight-plate" href="${recipeHash(recipe.id)}" tabindex="-1" aria-hidden="true">${plateMarkup(recipe)}</a>`
+      : `<span class="spotlight-plate" aria-hidden="true">${plateMarkup(null)}</span>`}
+    ${caption ? `<p class="spotlight-caption">${escapeHtml(caption)}</p>` : ""}
+  </section>`;
+}
+
+function renderHome() {
+  setPageTheme("default");
+  const today = todayIso();
+  const week = weekStartOf(today);
+  const entries = menuForWeek(week);
+  const todayCount = entries.filter(entry => entry.date === today).length;
+  const list = buildShoppingList(week);
+  const openItems = shopOpenCount(week, list);
+  const pantry = pantryOverview();
+  const recipes = recipesInCategory("Alle recepten");
+  const usedCategories = new Set(state.recipes.map(recipe => recipe.category)).size;
+  const withImage = state.recipes.filter(recipe => recipe.image).length;
+  const strip = weekDays(week).map(date => {
+    const count = entries.filter(entry => entry.date === date).length;
+    return `<span class="${count ? "has-meal" : ""}${date === today ? " is-today" : ""}">${dayName(date).slice(0, 2)}<i></i></span>`;
+  }).join("");
+  const attention = pantry.items.filter(entry => entry.info.level !== "ok").slice(0, 3);
+  const dishes = recipes.slice(0, 12).map(recipe => `<a class="dish-card" href="${recipeHash(recipe.id)}">
+      ${plateMarkup(recipe)}
+      <span class="dish-name">${escapeHtml(recipe.name)}</span>
+      <span class="dish-meta">${escapeHtml([recipe.category, recipeTimeLabel(recipe)].filter(Boolean).join(" · "))}</span>
+    </a>`).join("");
+  $("#recipe-detail").innerHTML = `
+    <section class="home" aria-labelledby="home-title">
+      <header class="home-head">
+        <div>
+          <p class="overline">${escapeHtml(longDate(today))}</p>
+          <h1 class="detail-title" id="home-title" tabindex="-1">${greeting()}, chef</h1>
+        </div>
+        <div class="quick-actions">
+          <button class="button button-light quick-action is-duplicate" type="button" data-action="new">${icon("plus")}<span>Nieuw recept</span></button>
+          <button class="button button-light quick-action" type="button" data-action="ai-import">${icon("spark")}<span>Uit foto of tekst</span></button>
+          <button class="button button-light quick-action is-duplicate" type="button" data-action="search">${icon("search")}<span>Zoeken</span></button>
+        </div>
+      </header>
+      ${renderSpotlight(today)}
+      <div class="dash-grid">
+        <a class="dash-tile" href="#/weekmenu">
+          <span class="dash-top"><span>Weekmenu</span><span class="dash-icon">${icon("calendar")}</span></span>
+          <span class="dash-value">${entries.length}<small>${entries.length === 1 ? "maaltijd" : "maaltijden"}</small></span>
+          <span class="dash-label">Week ${weekNumber(week)}${todayCount ? ` · vandaag ${todayCount}` : " · vandaag niets"}</span>
+          <span class="week-strip" aria-hidden="true">${strip}</span>
+        </a>
+        <a class="dash-tile" href="#/boodschappen">
+          <span class="dash-top"><span>Boodschappen</span><span class="dash-icon">${icon("basket")}</span></span>
+          <span class="dash-value">${openItems}<small>te halen</small></span>
+          <span class="dash-label">${list.spend
+            ? `${formatMoney(list.spend)} aan verpakkingen`
+            : list.items.length ? "Nog zonder prijzen" : "Vult zich vanuit het weekmenu"}</span>
+        </a>
+        <a class="dash-tile${pantry.expired ? " is-alert" : ""}" href="#/voorraad">
+          <span class="dash-top"><span>Houdbaarheid</span><span class="dash-icon">${icon("jar")}</span></span>
+          <span class="dash-value">${pantry.attention}<small>let op</small></span>
+          <span class="dash-label">${pantry.items.length
+            ? `${pantry.items.length} ${pantry.items.length === 1 ? "product" : "producten"} met datum`
+            : "Vink boodschappen af om bij te houden"}</span>
+          ${attention.length ? `<ul class="dash-list">${attention.map(({ item, info }) => `<li class="level-${info.level}"><span>${escapeHtml(item.name)}</span><span>${escapeHtml(info.short)}</span></li>`).join("")}</ul>` : ""}
+        </a>
+        <a class="dash-tile" href="#/recepten">
+          <span class="dash-top"><span>Recepten</span><span class="dash-icon">${icon("book")}</span></span>
+          <span class="dash-value">${state.recipes.length}<small>${state.recipes.length === 1 ? "gerecht" : "gerechten"}</small></span>
+          <span class="dash-label">${usedCategories} ${usedCategories === 1 ? "categorie" : "categorieën"} · ${withImage} met foto</span>
+        </a>
+      </div>
+      <div class="section-head"><h2>Gerechten</h2><a class="text-link" href="#/recepten">Alle recepten ${icon("arrow")}</a></div>
+      <div class="dish-rail">
+        ${dishes}
+        <button type="button" class="dish-card add-dish" data-action="new"><span class="add-dish-mark">${icon("plus")}</span>Nieuw recept</button>
+      </div>
+    </section>`;
+}
+
+/* ---------- Recepten: zoeken en categorieën ---------- */
+
+function categoryTilesMarkup() {
+  const categories = CATEGORIES.filter(category => category.name !== "Alle recepten");
+  const empty = categories.filter(category => !recipesInCategory(category.name).length);
+  const tiles = categories.filter(category => recipesInCategory(category.name).length).map(category => {
+    const items = recipesInCategory(category.name);
+    const images = items.filter(recipe => recipe.image).slice(0, 3);
+    return `<a class="category-tile${items.length ? "" : " is-empty"}" href="${categoryHash(category.name)}">
+      <span class="tile-media tile-media-${Math.max(1, images.length)}">
+        ${images.length ? images.map(recipe => recipeImageMarkup(recipe.image, "", "tile-image")).join("") : `<span class="tile-icon" aria-hidden="true">${category.icon}</span>`}
+      </span>
+      <span class="tile-body">
+        <span class="tile-heading"><strong>${escapeHtml(category.name)}</strong><span class="tile-count">${items.length} ${items.length === 1 ? "gerecht" : "gerechten"}</span></span>
+        ${items.length
+          ? `<span class="tile-recipes">${items.slice(0, 3).map(recipe => `<span>${escapeHtml(recipe.name)}</span>`).join("")}${items.length > 3 ? `<span class="tile-more">+ ${items.length - 3} meer</span>` : ""}</span>`
+          : '<span class="tile-empty">Nog leeg</span>'}
+      </span>
+    </a>`;
+  }).join("");
+  return `${tiles ? `<div class="category-grid">${tiles}</div>` : ""}
+    ${empty.length ? `<p class="empty-categories"><span>Nog leeg:</span> ${empty.map(category => `<a href="${categoryHash(category.name)}">${escapeHtml(category.name)}</a>`).join("")}</p>` : ""}`;
+}
+
+function libraryCountText() {
+  const count = visibleRecipes().length;
+  const query = searchQuery.trim();
+  return `${count} ${count === 1 ? "gerecht" : "gerechten"}${query ? ` gevonden voor ‘${query}’` : ""}`;
+}
+
+function renderLibraryResults() {
+  const recipes = visibleRecipes();
+  const query = searchQuery.trim();
+  const all = activeCategory === "Alle recepten";
+  if (!recipes.length && query) {
+    return '<p class="no-results">Geen gerechten gevonden. Probeer een ander woord of kies een andere categorie.</p>';
+  }
+  return `<div class="recipe-grid">
+    ${recipes.map(recipe => renderRecipeCard(recipe, all)).join("")}
+    ${query ? "" : `<button type="button" class="recipe-card add-card" data-action="new-in-category"><span class="add-card-mark">${icon("plus")}</span><strong>${all ? "Nieuw recept" : `Nieuw recept in ${escapeHtml(activeCategory.toLocaleLowerCase("nl"))}`}</strong></button>`}
+  </div>`;
+}
+
+function renderLibrary(category) {
+  setPageTheme("default");
+  activeCategory = category;
+  const all = category === "Alle recepten";
+  const chips = [
+    `<a class="chip" href="#/recepten"${all ? ' aria-current="page"' : ""}>Alle <small>${state.recipes.length}</small></a>`,
+    ...CATEGORIES.filter(item => item.name !== "Alle recepten").map(item => `<a class="chip" href="${categoryHash(item.name)}"${item.name === category ? ' aria-current="page"' : ""}>${escapeHtml(item.name)} <small>${recipesInCategory(item.name).length}</small></a>`)
+  ].join("");
+  const heading = all
+    ? `<p class="overline">Receptenboek</p><h1 class="detail-title" tabindex="-1">Recepten</h1>`
+    : `<nav class="detail-breadcrumb" aria-label="Kruimelpad"><a href="#/recepten">Recepten</a><span aria-hidden="true">›</span><span aria-current="page">${escapeHtml(category)}</span></nav>
+       <span class="category-label">Categorie</span><h1 class="detail-title" tabindex="-1">${escapeHtml(category)}</h1>`;
+  $("#recipe-detail").innerHTML = `
+    <header class="detail-heading page-heading">
+      <div class="detail-title-group">${heading}</div>
+      <div class="detail-actions">
+        <button class="icon-action" type="button" data-action="ai-import">${icon("spark")}<span>Uit foto of tekst</span></button>
+        <button class="icon-action is-primary" type="button" data-action="new-in-category">${icon("plus")}<span>Nieuw recept</span></button>
+      </div>
+    </header>
+    <div class="library-tools">
+      <label class="search-box">${icon("search")}<input id="library-search" type="search" value="${escapeHtml(searchQuery)}" placeholder="Zoek op gerecht, ingrediënt of stap…" aria-label="Zoek recepten" aria-controls="library-results" autocomplete="off"><kbd aria-hidden="true">/</kbd></label>
+      <nav class="chip-row" aria-label="Categorieën">${chips}</nav>
+    </div>
+    ${all ? `<section id="library-categories" aria-labelledby="categories-title"${searchQuery.trim() ? " hidden" : ""}>
+      <div class="section-head"><h2 id="categories-title">Categorieën</h2></div>
+      ${categoryTilesMarkup()}
+    </section>` : ""}
+    <section aria-labelledby="results-title">
+      <div class="section-head"><h2 id="results-title">${all ? "Alle gerechten" : "Gerechten"}</h2></div>
+      <p class="library-count" id="library-count" role="status">${escapeHtml(libraryCountText())}</p>
+      <div id="library-results">${renderLibraryResults()}</div>
+    </section>`;
+}
+
+function updateLibraryResults() {
+  $("#library-results").innerHTML = renderLibraryResults();
+  $("#library-count").textContent = libraryCountText();
+  $("#library-categories")?.toggleAttribute("hidden", Boolean(searchQuery.trim()));
+  hydrateRecipeImages();
+}
+
+/* ---------- Voorraad: houdbaarheid ---------- */
+
+function normalizePantry(pantry) {
+  // Ingekochte producten met hun houdbaarheidsdatum (alleen wat een datum heeft).
+  if (!Array.isArray(pantry)) return [];
+  return pantry.map(item => {
+    const name = cleanText(item?.name, 80);
+    if (!name || !ISO_DATE.test(item.bestBefore || "")) return null;
+    return {
+      id: typeof item.id === "string" && /^[a-z0-9-]{1,60}$/i.test(item.id) ? item.id : createEntryId("stock"),
+      name,
+      detail: cleanText(item.detail, 140),
+      store: cleanText(item.store, 60),
+      boughtOn: ISO_DATE.test(item.boughtOn || "") ? item.boughtOn : null,
+      bestBefore: item.bestBefore,
+      uses: Array.isArray(item.uses)
+        ? item.uses.filter(use => use && typeof use.recipeId === "string" && ISO_DATE.test(use.date || "")).slice(0, 30).map(use => ({ recipeId: use.recipeId, date: use.date }))
+        : [],
+      source: item.source && ISO_DATE.test(item.source.week || "") && typeof item.source.key === "string"
+        ? { week: item.source.week, key: item.source.key.slice(0, 300) }
+        : null
+    };
+  }).filter(Boolean).slice(0, 1000);
+}
+
+function daysUntil(value) {
+  return Math.round((parseIsoDate(value) - parseIsoDate(todayIso())) / 86400000);
+}
+
+function expiryInfo(value) {
+  const days = daysUntil(value);
+  const level = days < 0 ? "expired" : days === 0 ? "today" : days <= EXPIRY_SOON_DAYS ? "soon" : "ok";
+  const label = days < -1 ? `${-days} dagen over datum`
+    : days === -1 ? "sinds gisteren over datum"
+    : days === 0 ? "vandaag de laatste dag"
+    : days === 1 ? "nog 1 dag"
+    : `nog ${days} dagen`;
+  const short = days < 0 ? "over datum" : days === 0 ? "vandaag" : days === 1 ? "morgen" : `${days} dagen`;
+  return { days, level, label, short };
+}
+
+function activeUses(item) {
+  // Alleen geplande maaltijden die nog op het weekmenu staan.
+  return item.uses.filter(use => recipeById(use.recipeId) && state.menu.some(entry => entry.recipeId === use.recipeId && entry.date === use.date));
+}
+
+function pantryOverview() {
+  const items = state.pantry
+    .slice()
+    .sort((a, b) => a.bestBefore.localeCompare(b.bestBefore) || a.name.localeCompare(b.name, "nl"))
+    .map(item => ({ item, info: expiryInfo(item.bestBefore) }));
+  const expired = items.filter(entry => entry.info.level === "expired").length;
+  const soon = items.filter(entry => entry.info.level === "today" || entry.info.level === "soon").length;
+  return { items, expired, soon, ok: items.length - expired - soon, attention: expired + soon };
+}
+
+function pantryFor(week, key) {
+  return state.pantry.find(item => item.source?.week === week && item.source.key === key) || null;
+}
+
+function removePantryFor(week, key) {
+  const item = pantryFor(week, key);
+  if (item) state.pantry = state.pantry.filter(entry => entry !== item);
+  return item;
+}
+
+function useLabel(use) {
+  return `${recipeById(use.recipeId).name} (${dayName(use.date).slice(0, 2)} ${shortDate(use.date)})`;
+}
+
+function mealWarnings(entry) {
+  return state.pantry
+    .filter(item => item.bestBefore < entry.date && item.uses.some(use => use.recipeId === entry.recipeId && use.date === entry.date))
+    .map(item => `<p class="meal-warning">${icon("alert")}<span>${escapeHtml(item.name)}: houdbaar tot ${escapeHtml(shortDate(item.bestBefore))}</span></p>`)
+    .join("");
+}
+
+function expiryChip(stock, key, name) {
+  if (stock) {
+    const info = expiryInfo(stock.bestBefore);
+    return `<button type="button" class="expiry-chip level-${info.level}" data-expiry-edit="${escapeHtml(stock.id)}" aria-label="Houdbaar tot ${escapeHtml(dayLabel(stock.bestBefore))}, ${escapeHtml(info.label)}. Datum van ${escapeHtml(name)} wijzigen">${icon("clock")}THT ${escapeHtml(shortDate(stock.bestBefore))}</button>`;
+  }
+  return `<button type="button" class="expiry-chip is-empty" data-expiry-new="${escapeHtml(key)}" aria-label="Houdbaarheid van ${escapeHtml(name)} invullen">${icon("plus")}Houdbaarheid</button>`;
+}
+
+function shopToolbar(done, total, list) {
+  return `<div class="shop-toolbar no-print">
+    <p class="shop-progress" aria-live="polite">${total ? `${done} van ${total} afgevinkt` : "Nog niets op de lijst"}${list.unpriced ? ` · ${list.unpriced} ${list.unpriced === 1 ? "item heeft" : "items hebben"} geen prijs en ${list.unpriced === 1 ? "telt" : "tellen"} niet mee in het bedrag` : ""}</p>
+    <label class="switch-line"><input type="checkbox" role="switch" data-ask-expiry${state.settings.askExpiry ? " checked" : ""}> Houdbaarheid vragen bij afvinken</label>
+  </div>`;
+}
+
+function renderPantryItem({ item, info }) {
+  const uses = activeUses(item);
+  const late = uses.filter(use => use.date > item.bestBefore);
+  const details = [item.detail, item.store, item.boughtOn ? `gekocht ${shortDate(item.boughtOn)}` : ""].filter(Boolean).join(" · ");
+  return `<li class="pantry-item">
+    <div class="pantry-main">
+      <strong>${escapeHtml(item.name)}</strong>
+      ${details ? `<small>${escapeHtml(details)}</small>` : ""}
+      ${uses.length ? `<small>Voor: ${escapeHtml(uses.map(useLabel).join(", "))}</small>` : ""}
+    </div>
+    <div class="pantry-side">
+      <span class="expiry-badge level-${info.level}"><strong>${escapeHtml(shortDate(item.bestBefore))}</strong>${escapeHtml(info.label)}</span>
+      <button class="icon-action" type="button" data-pantry-edit="${escapeHtml(item.id)}" aria-label="Datum van ${escapeHtml(item.name)} wijzigen">${icon("edit")}<span>Datum</span></button>
+      <button class="icon-action" type="button" data-pantry-done="${escapeHtml(item.id)}" aria-label="${escapeHtml(item.name)} is op of weg: uit de lijst halen">${icon("check")}<span>Op</span></button>
+    </div>
+    ${late.length ? `<p class="pantry-warning">${icon("alert")}<span>Gepland op ${escapeHtml(late.map(use => dayLabel(use.date)).join(" en "))}, na de houdbaarheidsdatum.</span></p>` : ""}
+  </li>`;
+}
+
+function renderPantryPage() {
+  setPageTheme("default");
+  const overview = pantryOverview();
+  const groups = [
+    { level: "expired", title: "Over datum", items: overview.items.filter(entry => entry.info.level === "expired") },
+    { level: "soon", title: `Binnen ${EXPIRY_SOON_DAYS} dagen`, items: overview.items.filter(entry => entry.info.level === "today" || entry.info.level === "soon") },
+    { level: "ok", title: "Later", items: overview.items.filter(entry => entry.info.level === "ok") }
+  ].filter(group => group.items.length);
+  $("#recipe-detail").innerHTML = `
+    <header class="detail-heading page-heading">
+      <div class="detail-title-group">
+        <p class="overline">Voorraad</p>
+        <h1 class="detail-title" tabindex="-1">Houdbaarheid</h1>
+        <p class="detail-description">Wat je hebt ingekocht, op datum.</p>
+      </div>
+      <div class="detail-actions"><a class="icon-action" href="#/boodschappen">${icon("basket")}<span>Boodschappenlijst</span></a></div>
+    </header>
+    ${overview.items.length ? `<div class="pantry-summary">
+      <span class="status-pill level-expired"><span class="status-dot"></span><strong>${overview.expired}</strong> over datum</span>
+      <span class="status-pill level-soon"><span class="status-dot"></span><strong>${overview.soon}</strong> binnen ${EXPIRY_SOON_DAYS} dagen</span>
+      <span class="status-pill"><span class="status-dot"></span><strong>${overview.ok}</strong> later</span>
+    </div>
+    ${groups.map(group => `<section class="pantry-group level-${group.level}" aria-labelledby="pantry-${group.level}">
+      <h2 id="pantry-${group.level}"><span class="status-dot level-${group.level}" aria-hidden="true"></span>${group.title}<small>${group.items.length}</small></h2>
+      <ul class="pantry-list">${group.items.map(renderPantryItem).join("")}</ul>
+    </section>`).join("")}`
+    : `<div class="planner-empty"><p>Nog niets geregistreerd. Vink op de boodschappenlijst af wat je koopt; de app vraagt dan naar de houdbaarheidsdatum.</p><a class="button button-primary" href="#/boodschappen">Naar de boodschappenlijst</a></div>`}
+    <form class="pantry-add" data-pantry-form>
+      <h2>Zelf toevoegen</h2>
+      <label class="form-field">Product<input name="name" maxlength="80" required placeholder="Bijv. slagroom" autocomplete="off"></label>
+      <label class="form-field">Houdbaar tot<input name="date" type="date" required></label>
+      <button class="button button-primary" type="submit">${icon("plus")} Toevoegen</button>
+    </form>`;
+}
+
+function handlePantryClick(event) {
+  const edit = event.target.closest("[data-pantry-edit]");
+  if (edit) openPantryEdit(edit.dataset.pantryEdit, `[data-pantry-edit="${CSS.escape(edit.dataset.pantryEdit)}"]`);
+  const done = event.target.closest("[data-pantry-done]");
+  if (done) {
+    const item = state.pantry.find(entry => entry.id === done.dataset.pantryDone);
+    if (!item) return;
+    state.pantry = state.pantry.filter(entry => entry !== item);
+    if (!saveState()) {
+      state.pantry.push(item);
+      return;
+    }
+    refreshPlanner("[data-pantry-done], [data-pantry-form] input");
+    showToast(`${item.name} is uit de lijst gehaald.`);
+  }
+}
+
+/* ---------- Houdbaarheid vragen ---------- */
+
+function openPantryEdit(id, returnFocus) {
+  const item = state.pantry.find(entry => entry.id === id);
+  if (!item) return;
+  openExpiryDialog({ mode: "edit", pantryId: item.id, name: item.name, detail: item.detail, store: item.store, uses: activeUses(item), source: item.source, returnFocus });
+}
+
+function openExpiryForShop(week, key, mode) {
+  let context;
+  if (key.startsWith("extra:")) {
+    const extra = state.shopping[week]?.extras.find(item => item.id === key.slice(6));
+    if (!extra) return;
+    context = { name: extra.text, detail: "", store: "", uses: [], returnFocus: `[data-extra-check="${CSS.escape(extra.id)}"]` };
+  } else {
+    const item = buildShoppingList(week).items.find(entry => entry.key === key);
+    if (!item) return;
+    const product = item.packOk ? item.product : null;
+    context = {
+      name: item.name,
+      detail: product
+        ? `${item.packs} × ${[product.brand, product.productName].filter(Boolean).join(" ") || item.name} ${formatNumber(product.packSize)} ${product.packUnit || "stuks"}`
+        : item.measurable ? item.quantityLabel : "",
+      store: item.store || "",
+      uses: item.useDates,
+      returnFocus: `[data-shop-check="${CSS.escape(key)}"]`
+    };
+  }
+  const existing = pantryFor(week, key);
+  openExpiryDialog({ ...context, mode, source: { week, key }, pantryId: existing?.id || null });
+}
+
+function openExpiryDialog(context) {
+  expiryContext = context;
+  const existing = context.pantryId ? state.pantry.find(item => item.id === context.pantryId) : null;
+  const uses = (context.uses || []).filter(use => recipeById(use.recipeId));
+  $("#expiry-title").textContent = context.name;
+  $("#expiry-detail").textContent = [context.detail, context.store].filter(Boolean).join(" · ") || "Tot wanneer is dit product goed?";
+  $("#expiry-date").value = existing?.bestBefore || "";
+  $("#expiry-uses").textContent = uses.length ? `Gepland: ${uses.map(useLabel).join(", ")}` : "";
+  $("#expiry-ask-line").hidden = context.mode !== "ask";
+  $("#expiry-stop-asking").checked = false;
+  $("#expiry-remove").hidden = !existing;
+  $("#expiry-skip").textContent = context.mode === "ask" ? "Overslaan" : "Annuleren";
+  $("#expiry-error").hidden = true;
+  updateExpiryWarning();
+  $("#expiry-dialog").showModal();
+  if (!matchMedia("(pointer: coarse)").matches) $("#expiry-date").focus();
+}
+
+function updateExpiryWarning() {
+  const value = $("#expiry-date").value;
+  const warning = $("#expiry-warning");
+  $("#expiry-error").hidden = true;
+  if (!expiryContext || !ISO_DATE.test(value)) {
+    warning.hidden = true;
+    warning.innerHTML = "";
+    return;
+  }
+  const late = (expiryContext.uses || []).filter(use => use.date > value && recipeById(use.recipeId));
+  const messages = [];
+  if (value < todayIso()) messages.push("Deze datum is al voorbij.");
+  if (late.length) {
+    messages.push(`Let op: houdbaar tot ${dayLabel(value)}, maar ${late.map(use => `${recipeById(use.recipeId).name} staat op ${dayLabel(use.date)}`).join(" en ")}.`);
+  }
+  warning.hidden = !messages.length;
+  warning.innerHTML = messages.length ? `${icon("alert")}<span>${escapeHtml(messages.join(" "))}</span>` : "";
+}
+
+function closeExpiry() {
+  const context = expiryContext;
+  expiryContext = null;
+  if ($("#expiry-dialog").open) $("#expiry-dialog").close();
+  refreshPlanner(context?.returnFocus || null);
+}
+
+function saveExpiry(event) {
+  event.preventDefault();
+  const context = expiryContext;
+  if (!context) return;
+  const value = $("#expiry-date").value;
+  if (!ISO_DATE.test(value)) {
+    $("#expiry-error").textContent = "Kies een datum, of tik op ‘Overslaan’.";
+    $("#expiry-error").hidden = false;
+    $("#expiry-date").focus();
+    return;
+  }
+  const previousPantry = state.pantry.map(item => ({ ...item }));
+  const previousAsk = state.settings.askExpiry;
+  if (context.mode === "ask" && $("#expiry-stop-asking").checked) state.settings.askExpiry = false;
+  const existing = context.pantryId ? state.pantry.find(item => item.id === context.pantryId) : null;
+  if (existing) existing.bestBefore = value;
+  else {
+    state.pantry.push({
+      id: createEntryId("stock"),
+      name: context.name.slice(0, 80),
+      detail: (context.detail || "").slice(0, 140),
+      store: (context.store || "").slice(0, 60),
+      boughtOn: todayIso(),
+      bestBefore: value,
+      uses: (context.uses || []).map(use => ({ recipeId: use.recipeId, date: use.date })),
+      source: context.source || null
+    });
+  }
+  if (!saveState()) {
+    state.pantry = previousPantry;
+    state.settings.askExpiry = previousAsk;
+    return;
+  }
+  closeExpiry();
+  showToast(`${context.name}: houdbaar tot ${dayLabel(value)}.`);
+}
+
+function skipExpiry() {
+  if (expiryContext?.mode === "ask" && $("#expiry-stop-asking").checked) {
+    state.settings.askExpiry = false;
+    saveState();
+    showToast("Houdbaarheid wordt niet meer gevraagd. Zet het weer aan op de boodschappenlijst.");
+  }
+  closeExpiry();
+}
+
+function removeExpiry() {
+  const context = expiryContext;
+  const item = context?.pantryId ? state.pantry.find(entry => entry.id === context.pantryId) : null;
+  if (item) {
+    state.pantry = state.pantry.filter(entry => entry !== item);
+    if (!saveState()) {
+      state.pantry.push(item);
+      return;
+    }
+    showToast(`Datum van ${item.name} gewist.`);
+  }
+  closeExpiry();
+}
+
+/* ---------- Introductie ---------- */
+
+function introSeen() {
+  try {
+    return localStorage.getItem(INTRO_KEY) === "gezien";
+  } catch {
+    return true;
+  }
+}
+
+function markIntroSeen() {
+  try {
+    localStorage.setItem(INTRO_KEY, "gezien");
+  } catch {
+    // Zonder opslag tonen we de intro gewoon bij een volgende keer.
+  }
+}
+
+function introDishes() {
+  // Gerechten van vandaag eerst, daarna de rest op naam; liefst met afbeelding.
+  const today = todayIso();
+  const planned = new Set(state.menu.filter(entry => entry.date === today).map(entry => entry.recipeId));
+  const withImage = state.recipes.filter(recipe => recipe.image);
+  return (withImage.length ? withImage : state.recipes)
+    .slice()
+    .sort((a, b) => planned.has(b.id) - planned.has(a.id) || a.name.localeCompare(b.name, "nl"))
+    .slice(0, 4);
+}
+
+function introLater(callback, delay) {
+  introTimers.push(setTimeout(callback, delay));
+}
+
+function playIntro({ replay = false } = {}) {
+  const intro = $("#intro");
+  const reduced = matchMedia("(prefers-reduced-motion: reduce)").matches;
+  const dishes = introDishes();
+  introTimers.splice(0).forEach(clearTimeout);
+  introRunning = true;
+  introReplay = replay;
+  intro.className = `intro${reduced ? " is-static" : ""}${dishes.length ? "" : " show-brand"}`;
+  $("#intro-stage").innerHTML = (reduced ? dishes.slice(0, 3) : dishes).map(recipe => `<div class="intro-dish">
+      <span class="plate"><span class="plate-turn">${recipeImageMarkup(recipe.image, "", "plate-image")}</span></span>
+      <span class="intro-shine"></span>
+    </div>`).join("");
+  $("#intro-dots").innerHTML = reduced ? "" : dishes.map(() => "<span></span>").join("");
+  $("#intro-caption").className = "intro-caption";
+  $("#intro-caption").innerHTML = "";
+  intro.hidden = false;
+  $("#app").inert = true;
+  document.body.style.overflow = "hidden";
+  hydrateRecipeImages();
+  (reduced ? $("#intro-start") : $("#intro-skip")).focus({ preventScroll: true });
+  if (reduced) return;
+  const step = 2700;
+  const start = 650;
+  dishes.forEach((recipe, index) => introLater(() => showIntroDish(index, recipe), start + index * step));
+  const end = start + dishes.length * step;
+  if (dishes.length) introLater(() => intro.classList.add("show-brand"), end);
+  introLater(finishIntro, end + 1900);
+}
+
+function showIntroDish(index, recipe) {
+  const dishes = $$(".intro-dish", $("#intro-stage"));
+  dishes[index - 1]?.classList.add("is-leaving");
+  dishes[index]?.classList.add("is-active");
+  $$("#intro-dots span").forEach((dot, dotIndex) => {
+    dot.classList.toggle("is-active", dotIndex === index);
+    dot.classList.toggle("is-done", dotIndex < index);
+  });
+  const caption = $("#intro-caption");
+  caption.classList.remove("is-visible");
+  introLater(() => {
+    caption.innerHTML = `<small>${escapeHtml(recipe.category)}</small><span>${escapeHtml(recipe.name)}</span>`;
+    caption.classList.add("is-visible");
+  }, index ? 380 : 450);
+}
+
+function finishIntro() {
+  if (!introRunning) return;
+  introRunning = false;
+  introTimers.splice(0).forEach(clearTimeout);
+  markIntroSeen();
+  const intro = $("#intro");
+  const app = $("#app");
+  const reduced = intro.classList.contains("is-static") || matchMedia("(prefers-reduced-motion: reduce)").matches;
+  app.inert = false;
+  document.body.style.overflow = "";
+  if (introReplay && route.page !== "home") navigate("#/");
+  app.classList.add("is-entering");
+  intro.classList.add("is-leaving");
+  setTimeout(() => {
+    intro.hidden = true;
+    intro.className = "intro";
+    $("#intro-stage").innerHTML = "";
+    app.classList.remove("is-entering");
+  }, reduced ? 20 : 1000);
+  requestAnimationFrame(() => $("#recipe-detail h1")?.focus({ preventScroll: true }));
+}
+
+/* ---------- Koppelingen ---------- */
+
+function bindRedesign() {
+  $("#search-trigger").addEventListener("click", openSearch);
+  $("#more-button").addEventListener("click", () => $("#more-dialog").showModal());
+  $("#export-button").addEventListener("click", () => $("#more-dialog").close());
+  $("#import-button").addEventListener("click", () => {
+    $("#more-dialog").close();
+    $("#import-file").click();
+  });
+  $("#replay-intro").addEventListener("click", () => {
+    $("#more-dialog").close();
+    playIntro({ replay: true });
+  });
+  $("#intro-skip").addEventListener("click", finishIntro);
+  $("#intro-start").addEventListener("click", finishIntro);
+
+  $("#expiry-form").addEventListener("submit", saveExpiry);
+  $$("[data-expiry-cancel]").forEach(button => button.addEventListener("click", skipExpiry));
+  $("#expiry-remove").addEventListener("click", removeExpiry);
+  $("#expiry-dialog").addEventListener("cancel", event => {
+    event.preventDefault();
+    skipExpiry();
+  });
+  $("#expiry-date").addEventListener("input", updateExpiryWarning);
+  $("#expiry-date").addEventListener("change", updateExpiryWarning);
+  $("#expiry-dialog").addEventListener("click", event => {
+    const add = event.target.closest("[data-expiry-add]");
+    if (!add) return;
+    $("#expiry-date").value = addDays(todayIso(), Number(add.dataset.expiryAdd));
+    updateExpiryWarning();
+  });
+
+  $("#recipe-detail").addEventListener("input", event => {
+    if (event.target.id !== "library-search") return;
+    searchQuery = event.target.value;
+    updateLibraryResults();
+  });
+  $("#recipe-detail").addEventListener("submit", event => {
+    const form = event.target.closest("[data-pantry-form]");
+    if (!form) return;
+    event.preventDefault();
+    const name = cleanText(form.elements.name.value, 80);
+    const date = form.elements.date.value;
+    if (!name || !ISO_DATE.test(date)) {
+      (name ? form.elements.date : form.elements.name).focus();
+      return;
+    }
+    state.pantry.push({ id: createEntryId("stock"), name, detail: "", store: "", boughtOn: todayIso(), bestBefore: date, uses: [], source: null });
+    if (!saveState()) {
+      state.pantry.pop();
+      return;
+    }
+    refreshPlanner('[data-pantry-form] input[name="name"]');
+    showToast(`${name}: houdbaar tot ${dayLabel(date)}.`);
+  });
+}
+
 function registerServiceWorker() {
   if (!("serviceWorker" in navigator)) return;
   navigator.serviceWorker.register("./sw.js").catch(error => {
@@ -2904,14 +3524,17 @@ function registerServiceWorker() {
 }
 
 function init() {
+  state = loadState();
   if (!state.recipes.some(recipe => recipe.id === state.activeRecipeId)) {
     state.activeRecipeId = state.recipes[0]?.id || null;
   }
   bindEvents();
   bindAiImport();
   bindPlanner();
+  bindRedesign();
   window.addEventListener("hashchange", handleRoute);
   handleRoute();
+  if (!introSeen()) playIntro();
   if ("serviceWorker" in navigator && !window.matchMedia("(display-mode: standalone)").matches) {
     $("#install-button").hidden = false;
   }

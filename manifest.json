@@ -1,14 +1,14 @@
 {
   "id": "./",
-  "name": "Keukenmaat — recepten voor de keuken",
+  "name": "Keukenmaat — de keuken in één app",
   "short_name": "Keukenmaat",
-  "description": "Recepten bewaren en gebruiken in de keuken, ook offline.",
+  "description": "Recepten, weekmenu, boodschappen en houdbaarheid voor de keuken. Werkt ook offline.",
   "lang": "nl",
   "start_url": "./",
   "scope": "./",
   "display": "standalone",
-  "background_color": "#f2eee7",
-  "theme_color": "#f2eee7",
+  "background_color": "#120f0c",
+  "theme_color": "#120f0c",
   "icons": [
     {
       "src": "icon.svg",
